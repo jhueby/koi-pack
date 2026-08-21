@@ -82,7 +82,7 @@ configuration:
   section: Collect
   advanced: true
   required: false
-description: KOI is an endpoint security platform that provides visibility and control over browser extensions, SaaS applications, and web-based threats.
+description: Koi (Agentic Endpoint Security) provides visibility and governance over non-binary software supply chains including browser extensions, IDE extensions, code packages, AI models, MCP servers, OS packages, binaries, and repositories.
 display: KOI
 name: KOI
 script:
@@ -125,6 +125,67 @@ script:
     - contextPath: KOI.Event.created_at
       description: The creation time of the event (audit logs).
       type: Date
+  - name: koi-alert-list
+    description: Retrieves a list of alerts from the Koi OCSF alert feed. Supports filtering by alert type, event ID, and date range. Returns structured alert data including finding info, severity, resources, and observables.
+    arguments:
+    - name: alert_type
+      description: 'Filter alerts by type. "system" returns system alerts (e.g., guardrails, malware). "policy" returns policy violation alerts.'
+      auto: PREDEFINED
+      predefined:
+      - system
+      - policy
+    - name: created_at_gte
+      description: 'Filter alerts created on or after this date (ISO 8601 format, e.g., 2024-01-01T00:00:00Z).'
+    - name: created_at_lte
+      description: 'Filter alerts created on or before this date (ISO 8601 format, e.g., 2024-12-31T23:59:59Z).'
+    - name: event_id
+      description: 'Filter by a specific event ID.'
+    - name: sort_direction
+      description: 'Sort direction for results.'
+      auto: PREDEFINED
+      predefined:
+      - asc
+      - desc
+    - name: page
+      description: 'Page number for pagination (1-based). When provided, fetches a single page and ignores the limit argument.'
+    - name: page_size
+      description: 'Number of results per page (default: 50, max: 500). Used only in single-page mode together with the page argument.'
+    - name: limit
+      description: 'Maximum total number of alerts to return via auto-pagination (default: 50). Ignored when the page argument is provided.'
+    outputs:
+    - contextPath: Koi.Alert.metadata.notification_event_id
+      description: Unique notification event identifier.
+      type: String
+    - contextPath: Koi.Alert.finding_info.title
+      description: Title of the finding that triggered the alert.
+      type: String
+    - contextPath: Koi.Alert.finding_info.types
+      description: Types/categories of the finding.
+      type: Unknown
+    - contextPath: Koi.Alert.severity
+      description: Alert severity label.
+      type: String
+    - contextPath: Koi.Alert.risk_level
+      description: Risk level (low, medium, high, critical).
+      type: String
+    - contextPath: Koi.Alert.risk_score
+      description: Numeric risk score.
+      type: Number
+    - contextPath: Koi.Alert.status
+      description: Alert status.
+      type: String
+    - contextPath: Koi.Alert.message
+      description: Human-readable alert message.
+      type: String
+    - contextPath: Koi.Alert.time
+      description: Alert timestamp in ISO 8601 format.
+      type: Date
+    - contextPath: Koi.Alert.resources
+      description: Resources associated with the alert.
+      type: Unknown
+    - contextPath: Koi.Alert.observables
+      description: Observables extracted from the alert.
+      type: Unknown
   - name: koi-policy-list
     description: Retrieves a list of all policies. Use 'page' and 'page_size' to fetch a specific page, or use 'limit' to auto-paginate and collect up to the specified number of policies. If 'page' is provided, 'limit' is ignored.
     arguments:
@@ -2062,6 +2123,96 @@ script:
       description: The ID of the user to delete.
       required: true
     outputs: []
+  - name: koi-item-enrich
+    description: Enriches a software item from the Koi marketplace catalog. Returns a custom "Koi Software Item" indicator with DBot score based on the item's risk assessment, surfaces risk findings and compliance details, and creates CVE indicators for any vulnerability findings.
+    arguments:
+    - name: item_id
+      description: The unique identifier of the item to enrich.
+      required: true
+    - name: marketplace
+      description: The marketplace the item belongs to.
+      required: true
+      auto: PREDEFINED
+      predefined:
+      - chrome_web_store
+      - edge_add_ons
+      - firefox_add_ons
+      - vscode
+      - jetbrains
+      - npm
+      - pypi
+      - homebrew
+      - chocolatey
+      - docker
+      - hugging_face
+      - ollama
+      - github
+      - gitlab
+      - bitbucket
+      - binaries
+      - claude_desktop_extensions
+      - office_add_ins
+      - open_vsx_registry
+      - mcp_registry
+      - cursor
+      - windsurf
+      - notepad++
+      - skill
+      - github_mcp_registry
+    - name: version
+      description: 'Specific version to enrich. If not provided, the latest version is used.'
+    outputs:
+    - contextPath: Koi.ItemEnrichment.item_id
+      description: The unique identifier of the enriched item.
+      type: String
+    - contextPath: Koi.ItemEnrichment.name
+      description: The name of the software item.
+      type: String
+    - contextPath: Koi.ItemEnrichment.marketplace
+      description: The marketplace the item belongs to.
+      type: String
+    - contextPath: Koi.ItemEnrichment.risk_score
+      description: The overall risk score of the item (0-10).
+      type: Number
+    - contextPath: Koi.ItemEnrichment.risk_level
+      description: The risk level (low, medium, high, critical, pending).
+      type: String
+    - contextPath: Koi.ItemEnrichment.version
+      description: The version that was enriched.
+      type: String
+    - contextPath: Koi.ItemEnrichment.publisher
+      description: The publisher of the item.
+      type: String
+    - contextPath: Koi.ItemEnrichment.findings_count
+      description: Total number of risk findings.
+      type: Number
+    - contextPath: Koi.ItemEnrichment.compliance_status
+      description: Compliance status of the item.
+      type: String
+    - contextPath: DBotScore.Indicator
+      description: The indicator that was tested.
+      type: String
+    - contextPath: DBotScore.Type
+      description: The indicator type.
+      type: String
+    - contextPath: DBotScore.Vendor
+      description: The vendor used to calculate the score.
+      type: String
+    - contextPath: DBotScore.Score
+      description: The actual score.
+      type: Number
+    - contextPath: DBotScore.Reliability
+      description: Reliability of the source.
+      type: String
+    - contextPath: CVE.ID
+      description: CVE identifier.
+      type: String
+    - contextPath: CVE.Description
+      description: Description of the CVE.
+      type: String
+    - contextPath: CVE.CVSS.Score
+      description: CVSS score of the CVE.
+      type: Number
   runonce: false
   script: '-'
   type: python

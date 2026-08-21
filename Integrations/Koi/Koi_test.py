@@ -4187,13 +4187,15 @@ class TestCommandMapCompleteness:
             "koi-user-list",
             "koi-user-create",
             "koi-user-delete",
+            "koi-alert-list",
+            "koi-item-enrich",
         ]
         for cmd in new_commands:
             assert cmd in COMMAND_MAP, f"Command '{cmd}' should be in COMMAND_MAP"
 
     def test_command_map_total_count(self):
         koi_commands = [k for k in COMMAND_MAP if k.startswith("koi-")]
-        assert len(koi_commands) == 48
+        assert len(koi_commands) == 50
 
 
 # endregion

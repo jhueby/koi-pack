@@ -1,4 +1,5 @@
 import json
+import re
 import traceback
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass, field
@@ -26,6 +27,10 @@ Integration for fetching Alerts and Audit Logs from the KOI API.
 # Constants and helpers
 # =================================
 INTEGRATION_NAME = "KOI"
+INDICATOR_TYPE = "Koi Software Item"
+
+SHA1_RE = re.compile(r'^[A-Fa-f0-9]{40}$')
+SHA256_RE = re.compile(r'^[A-Fa-f0-9]{64}$')
 
 
 class ApiPaths:
@@ -637,6 +642,27 @@ def _validate_pagination_args(page_size: int, limit_arg: int | None) -> None:
         raise DemistoException(f"limit ({limit_arg}) exceeds the maximum allowed value of {Config.MAX_LIMIT}.")
 
 
+def koi_risk_to_dbot_score(risk_score: float | None, risk_level: str | None) -> int:
+    """Map Koi risk score (0-10) to DBot score (0-3).
+
+    Koi risk levels: Low (1-3), Medium (4-6), High (7-9), Critical (10).
+    DBot scores: 0=Unknown, 1=Good, 2=Suspicious, 3=Malicious.
+    """
+    if risk_score is None and risk_level is None:
+        return Common.DBotScore.NONE
+    if risk_level == "pending":
+        return Common.DBotScore.NONE
+    if risk_score is not None:
+        if risk_score <= 3:
+            return Common.DBotScore.GOOD
+        if risk_score <= 6:
+            return Common.DBotScore.SUSPICIOUS
+        return Common.DBotScore.BAD
+    level_map = {"low": Common.DBotScore.GOOD, "medium": Common.DBotScore.SUSPICIOUS,
+                 "high": Common.DBotScore.BAD, "critical": Common.DBotScore.BAD}
+    return level_map.get(risk_level, Common.DBotScore.NONE)
+
+
 # endregion
 
 # region Client
@@ -734,6 +760,27 @@ class Client(ContentClient):
         demisto.debug(f"[API Fetch] {log_type.type_string} | Page {page}: {len(events)} events returned")
 
         return events
+
+    def get_alerts(
+        self,
+        page: int = 1,
+        page_size: int = Config.DEFAULT_PAGE_SIZE,
+        alert_type: str | None = None,
+        created_at_gte: str | None = None,
+        created_at_lte: str | None = None,
+        event_id: str | None = None,
+        sort_direction: str | None = None,
+    ) -> dict[str, Any]:
+        params: dict[str, Any] = assign_params(
+            page=page,
+            page_size=min(page_size, Config.MAX_PAGE_SIZE),
+            alert_type=alert_type,
+            created_at_gte=created_at_gte,
+            created_at_lte=created_at_lte,
+            event_id=event_id,
+            sort_direction=sort_direction,
+        )
+        return self._http_request(method="GET", url_suffix=ApiPaths.ALERTS, params=params)
 
     def get_policies(
         self,
@@ -3122,11 +3169,77 @@ def koi_private_item_details_get_command(client: Client, args: dict[str, Any]) -
     version = args.get("version")
     response = client.get_private_item_details(item_id=item_id, version=version)
 
-    readable_output = tableToMarkdown(
-        f"{INTEGRATION_NAME} Private Item Details", response, headerTransform=string_to_table_header
+    overview = response.get("overview", {})
+    extension = overview.get("extension", {})
+    findings = overview.get("findings", [])
+    vulnerabilities_data = response.get("vulnerabilities", {})
+    vulns = vulnerabilities_data.get("vulnerabilities", []) if isinstance(vulnerabilities_data, dict) else []
+    secrets_data = response.get("secrets", {})
+    secrets = secrets_data.get("secrets", []) if isinstance(secrets_data, dict) else []
+    ext_comms = response.get("externalCommunication", {})
+    domains = ext_comms.get("domains", []) if isinstance(ext_comms, dict) else []
+    code_analysis = response.get("codeAnalysis", {})
+    safer_alts = response.get("saferAlternatives", [])
+
+    overview_row = {
+        "item_id": extension.get("extensionId", item_id),
+        "display_name": extension.get("displayName"),
+        "version": extension.get("version"),
+        "marketplace": extension.get("marketplace"),
+        "publisher": extension.get("publisherName"),
+        "risk_level": extension.get("riskLevel"),
+        "risk_score": extension.get("riskScore"),
+        "installs": extension.get("installs"),
+    }
+    overview_table = tableToMarkdown(
+        f"{INTEGRATION_NAME} Private Item Overview", overview_row,
+        headers=["item_id", "display_name", "version", "marketplace", "publisher",
+                 "risk_level", "risk_score", "installs"],
+        headerTransform=string_to_table_header,
     )
+
+    findings_table = tableToMarkdown(
+        "Security Findings", findings,
+        headers=["name", "category", "riskLevel", "description"],
+        headerTransform=string_to_table_header,
+    ) if findings else ""
+
+    vuln_table = tableToMarkdown(
+        "Vulnerabilities", vulns,
+        headers=["cve", "packageName", "packageVersion", "cvssScore"],
+        headerTransform=string_to_table_header,
+    ) if vulns else ""
+
+    secrets_table = tableToMarkdown(
+        "Hardcoded Secrets", secrets,
+        headers=["name", "path", "verified"],
+        headerTransform=string_to_table_header,
+    ) if secrets else ""
+
+    domains_table = tableToMarkdown(
+        "External Domains", domains[:20],
+        headers=["domain", "path"],
+        headerTransform=string_to_table_header,
+    ) if domains else ""
+
+    insights = code_analysis.get("insights") if isinstance(code_analysis, dict) else None
+    insights_section = f"\n\n### Code Analysis Insights\n{insights}" if insights else ""
+
+    alts_table = tableToMarkdown(
+        "Safer Alternatives", safer_alts,
+        headers=["displayName", "marketplace", "riskLevel"],
+        headerTransform=string_to_table_header,
+    ) if safer_alts else ""
+
+    sections = [overview_table, findings_table, vuln_table, secrets_table,
+                domains_table, insights_section, alts_table]
+    readable_output = "\n\n".join(s for s in sections if s)
+
     return CommandResults(
-        readable_output=readable_output, outputs_prefix="Koi.PrivateItem", outputs_key_field="id", outputs=response
+        readable_output=readable_output,
+        outputs_prefix="Koi.PrivateItem",
+        outputs_key_field="overview.extension.extensionId",
+        outputs=response,
     )
 
 
@@ -3300,6 +3413,230 @@ def _paginate_generic(
     return items
 
 
+# --- Alert Commands ---
+
+
+def koi_alert_list_command(client: Client, args: dict[str, Any]) -> CommandResults:
+    demisto.debug("[Command] koi-alert-list triggered")
+
+    filter_kwargs = assign_params(
+        alert_type=args.get("alert_type"),
+        created_at_gte=get_formatted_utc_time(args["created_at_gte"]) if args.get("created_at_gte") else None,
+        created_at_lte=get_formatted_utc_time(args["created_at_lte"]) if args.get("created_at_lte") else None,
+        event_id=args.get("event_id"),
+        sort_direction=args.get("sort_direction"),
+    )
+
+    page_arg = arg_to_number(args.get("page"))
+    page_size = arg_to_number(args.get("page_size")) or Config.DEFAULT_PAGE_SIZE
+    limit_arg = arg_to_number(args.get("limit"))
+    _validate_pagination_args(page_size, limit_arg)
+
+    if page_arg:
+        response = client.get_alerts(page=page_arg, page_size=page_size, **filter_kwargs)
+        demisto.debug(f"[Command] koi-alert-list raw response keys: {list(response.keys())}, "
+                      f"total_count: {response.get('total_count')}, alerts count: {len(response.get('alerts', []))}")
+        alerts = response.get("alerts", [])
+    else:
+        limit = limit_arg or Config.DEFAULT_LIMIT
+        alerts = _paginate_generic(
+            lambda p, ps: client.get_alerts(page=p, page_size=ps, **filter_kwargs),
+            limit=limit,
+            items_key="alerts",
+        )
+        demisto.debug(f"[Command] koi-alert-list auto-paginated {len(alerts)} alerts")
+
+    display_rows = []
+    for alert in alerts:
+        finding_info = alert.get("finding_info", {})
+        metadata = alert.get("metadata", {})
+        resources = alert.get("resources", [])
+        item_resource = next((r for r in resources if r.get("type") == "item"), None)
+        device_resource = next((r for r in resources if r.get("type") == "device"), None)
+
+        row = {
+            "notification_event_id": metadata.get("notification_event_id"),
+            "title": finding_info.get("title"),
+            "type": ", ".join(finding_info.get("types", [])),
+            "severity": alert.get("severity"),
+            "risk_level": alert.get("risk_level"),
+            "risk_score": alert.get("risk_score"),
+            "status": alert.get("status"),
+            "confidence": alert.get("confidence"),
+            "message": alert.get("message"),
+            "item_name": item_resource.get("name") if item_resource else None,
+            "item_uid": item_resource.get("uid") if item_resource else None,
+            "device_name": device_resource.get("name") if device_resource else None,
+            "time": datetime.fromtimestamp(alert["time"] / 1000, tz=UTC).strftime(Config.DATE_FORMAT) if alert.get("time") else None,
+        }
+        display_rows.append(row)
+
+    readable_output = tableToMarkdown(
+        f"{INTEGRATION_NAME} Alerts",
+        display_rows,
+        headers=["notification_event_id", "title", "type", "severity", "risk_level", "risk_score",
+                 "status", "item_name", "device_name", "time", "message"],
+        headerTransform=string_to_table_header,
+    )
+
+    return CommandResults(
+        readable_output=readable_output,
+        outputs_prefix="Koi.Alert",
+        outputs_key_field="metadata.notification_event_id",
+        outputs=alerts,
+    )
+
+
+# --- Enrichment Commands ---
+
+
+def koi_item_enrich_command(client: Client, args: dict[str, Any]) -> list[CommandResults]:
+    demisto.debug("[Command] koi-item-enrich triggered")
+
+    item_id = args["item_id"]
+    marketplace = args["marketplace"]
+    version = args.get("version")
+
+    response = client.get_koidex_risk_report(
+        item_id=item_id, marketplace=marketplace, version=version
+    )
+
+    risk_score = response.get("risk")
+    risk_level = response.get("risk_level")
+    indicator_value = f"{item_id}:{marketplace}"
+
+    dbot_score = Common.DBotScore(
+        indicator=indicator_value,
+        indicator_type=DBotScoreType.CUSTOM,
+        integration_name=INTEGRATION_NAME,
+        score=koi_risk_to_dbot_score(risk_score, risk_level),
+        reliability=demisto.params().get("integrationReliability", "B - Usually reliable"),
+    )
+
+    findings_data = response.get("findings", {})
+    findings_list = findings_data.get("findings", []) if isinstance(findings_data, dict) else []
+    compliance_data = response.get("compliance", {})
+    compliance_rules = compliance_data.get("rules", []) if isinstance(compliance_data, dict) else []
+
+    indicator_data = {
+        "item_id": item_id,
+        "marketplace": marketplace,
+        "version": response.get("version"),
+        "item_display_name": response.get("item_display_name"),
+        "package_name": response.get("package_name"),
+        "risk_score": risk_score,
+        "risk_level": risk_level,
+        "risk_status": response.get("risk_status"),
+        "ai_risk_summary": response.get("ai_risk_summary"),
+        "findings_count": findings_data.get("total_count", 0) if isinstance(findings_data, dict) else 0,
+        "compliance_count": compliance_data.get("total_count", 0) if isinstance(compliance_data, dict) else 0,
+    }
+
+    custom_indicator = Common.CustomIndicator(
+        indicator_type="Koi Software Item",
+        dbot_score=dbot_score,
+        value=indicator_value,
+        data=indicator_data,
+        context_prefix="KoiSoftwareItem",
+    )
+
+    results: list[CommandResults] = []
+
+    findings_table = tableToMarkdown(
+        "Findings", findings_list,
+        headers=["finding_id", "finding_name", "severity", "description"],
+        headerTransform=string_to_table_header,
+    ) if findings_list else "No findings."
+
+    compliance_table = tableToMarkdown(
+        "Compliance Rules", compliance_rules,
+        headers=["rule_id", "rule_name", "status", "description"],
+        headerTransform=string_to_table_header,
+    ) if compliance_rules else "No compliance data."
+
+    summary_table = tableToMarkdown(
+        f"{INTEGRATION_NAME} Item Enrichment",
+        indicator_data,
+        headers=["item_id", "item_display_name", "marketplace", "version",
+                 "risk_score", "risk_level", "risk_status", "findings_count", "compliance_count"],
+        headerTransform=string_to_table_header,
+    )
+
+    relationships: list[EntityRelationship] = []
+    reliability = demisto.params().get("integrationReliability", "B - Usually reliable")
+
+    sha256 = response.get("sha256", "")
+    if sha256 and SHA256_RE.match(sha256):
+        relationships.append(EntityRelationship(
+            entity_a=indicator_value,
+            entity_a_type=INDICATOR_TYPE,
+            name=EntityRelationship.Relationships.RELATED_TO,
+            entity_b=sha256,
+            entity_b_type=FeedIndicatorType.File,
+            reverse_name=EntityRelationship.Relationships.RELATED_TO,
+            source_reliability=reliability,
+            brand=INTEGRATION_NAME,
+        ))
+    elif SHA1_RE.match(item_id) or SHA256_RE.match(item_id):
+        relationships.append(EntityRelationship(
+            entity_a=indicator_value,
+            entity_a_type=INDICATOR_TYPE,
+            name=EntityRelationship.Relationships.RELATED_TO,
+            entity_b=item_id,
+            entity_b_type=FeedIndicatorType.File,
+            reverse_name=EntityRelationship.Relationships.RELATED_TO,
+            source_reliability=reliability,
+            brand=INTEGRATION_NAME,
+        ))
+
+    for finding in findings_list:
+        finding_name = finding.get("finding_name", "")
+        if finding_name.upper().startswith("CVE-"):
+            relationships.append(EntityRelationship(
+                entity_a=indicator_value,
+                entity_a_type=INDICATOR_TYPE,
+                name=EntityRelationship.Relationships.RELATED_TO,
+                entity_b=finding_name,
+                entity_b_type=FeedIndicatorType.CVE,
+                reverse_name=EntityRelationship.Relationships.RELATED_TO,
+                source_reliability=reliability,
+                brand=INTEGRATION_NAME,
+            ))
+
+    readable = f"{summary_table}\n\n### AI Risk Summary\n{response.get('ai_risk_summary', 'N/A')}\n\n{findings_table}\n\n{compliance_table}"
+
+    results.append(CommandResults(
+        readable_output=readable,
+        outputs_prefix="Koi.ItemEnrichment",
+        outputs_key_field="item_id",
+        outputs=response,
+        indicator=custom_indicator,
+        relationships=relationships,
+        raw_response=response,
+    ))
+
+    for finding in findings_list:
+        finding_name = finding.get("finding_name", "")
+        if finding_name.startswith("CVE-"):
+            cve_dbot = Common.DBotScore(
+                indicator=finding_name,
+                indicator_type=DBotScoreType.CVE,
+                integration_name=INTEGRATION_NAME,
+                score=koi_risk_to_dbot_score(None, finding.get("severity")),
+            )
+            cve = Common.CVE(
+                id=finding_name,
+                description=finding.get("description", ""),
+                dbot_score=cve_dbot,
+            )
+            results.append(CommandResults(
+                readable_output=f"CVE {finding_name} found in {response.get('item_display_name', item_id)}",
+                indicator=cve,
+            ))
+
+    return results
+
+
 # endregion
 
 # region Main router
@@ -3311,6 +3648,8 @@ COMMAND_MAP: dict[str, Any] = {
     "test-module": test_module,
     "koi-get-events": get_events_command,
     "fetch-events": fetch_events_command,
+    # Alerts
+    "koi-alert-list": koi_alert_list_command,
     # Policies
     "koi-policy-list": koi_policy_list_command,
     "koi-policy-status-update": koi_policy_status_update_command,
@@ -3372,6 +3711,8 @@ COMMAND_MAP: dict[str, Any] = {
     "koi-user-list": koi_user_list_command,
     "koi-user-create": koi_user_create_command,
     "koi-user-delete": koi_user_delete_command,
+    # Enrichment
+    "koi-item-enrich": koi_item_enrich_command,
 }
 
 
